@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block content %}<div class="card"><h2>Share link created</h2><p>Send this link to the employer:</p><code class="break">{{request.host_url}}verify/{{token}}</code><p class="muted">The link expires automatically. Share it only with the intended verifier.</p><a class="button" href="/dashboard">Done</a></div>{% endblock %}

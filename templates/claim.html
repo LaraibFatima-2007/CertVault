@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block content %}<div class="card narrow"><h2>Claim certificate</h2><form method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><label>Certificate number</label><input name="cert_no" required><label>One-time claim code</label><input name="code" required><button>Claim</button></form></div>{% endblock %}
