@@ -1,0 +1,1 @@
+{% extends "base.html" %}{% block content %}<h1>Hash-chained audit log</h1><div class="card"><table><tr><th>Time</th><th>Event</th><th>Previous hash</th><th>Entry hash</th></tr>{% for r in rows %}<tr><td>{{r.created_at}}</td><td>{{r.event}}</td><td><code>{{r.previous_hash[:16]}}…</code></td><td><code>{{r.entry_hash[:16]}}…</code></td></tr>{% endfor %}</table></div>{% endblock %}
