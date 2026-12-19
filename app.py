@@ -1,18 +1,34 @@
-import os, json, sqlite3, hashlib, secrets, hmac, re
+import os, json, sqlite3, secrets, hmac, re
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, session, flash, abort
 from werkzeug.security import generate_password_hash, check_password_hash
-from cryptography.hazmat.primitives.asymmetric import padding
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.fernet import Fernet
+from crypto import (
+    DecryptionError,
+    QRGenerationError,
+    build_verification_url,
+    decrypt_json,
+    decrypt_legacy_fernet,
+    encrypt_json,
+    ensure_rsa_keypair,
+    generate_verification_qr_data_uri,
+    is_aesgcm_payload,
+    is_fernet_token,
+    load_aes_key,
+    load_private_key,
+    load_public_key,
+    save_aes_key,
+    sha256_hash,
+    sign_data,
+    verify_signature as crypto_verify_signature,
+)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(APP_DIR, "certvault.db")
-KEY_FILE = os.path.join(APP_DIR, "storage.key")
-PRIVATE_FILE = os.path.join(APP_DIR, "registrar_private.pem")
-PUBLIC_FILE = os.path.join(APP_DIR, "registrar_public.pem")
+KEY_FILE = os.path.join(APP_DIR, "storage.key")  # Legacy Fernet key (read-only migration/fallback)
+AES_KEY_FILE = os.environ.get("CERTVAULT_AES_KEY_FILE") or os.path.join(APP_DIR, "storage_aes.key")
+PRIVATE_FILE = os.environ.get("CERTVAULT_RSA_PRIVATE_KEY_PATH") or os.path.join(APP_DIR, "registrar_private.pem")
+PUBLIC_FILE = os.environ.get("CERTVAULT_RSA_PUBLIC_KEY_PATH") or os.path.join(APP_DIR, "registrar_public.pem")
 
 app = Flask(__name__)
 
@@ -86,18 +102,37 @@ def connect():
     con.create_function("pwcheck", 2, lambda stored, pw: 1 if stored and check_password_hash(stored, pw) else 0)
     return con
 
-def init_keys():
-    if not os.path.exists(KEY_FILE):
-        with open(KEY_FILE, "wb") as f: f.write(Fernet.generate_key())
-    if not os.path.exists(PRIVATE_FILE):
-        private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        with open(PRIVATE_FILE, "wb") as f:
-            f.write(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-        with open(PUBLIC_FILE, "wb") as f:
-            f.write(private.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+def _rsa_key_password():
+    pw = os.environ.get("CERTVAULT_RSA_PRIVATE_KEY_PASSWORD")
+    return pw if pw else None
 
-def cipher():
-    return Fernet(open(KEY_FILE, "rb").read())
+def init_keys():
+    # Generate a local AES-256-GCM key only when neither env var nor key file exists.
+    # Never deletes or overwrites legacy storage.key or existing RSA issuer keys.
+    if not os.environ.get("CERTVAULT_AES_KEY", "").strip() and not os.path.exists(AES_KEY_FILE):
+        save_aes_key(AES_KEY_FILE, overwrite=False)
+    ensure_rsa_keypair(PRIVATE_FILE, PUBLIC_FILE, password=_rsa_key_password())
+
+def get_aes_key() -> bytes:
+    return load_aes_key(key_file=AES_KEY_FILE, env_var="CERTVAULT_AES_KEY")
+
+def encrypt_certificate_data(data: dict) -> bytes:
+    """Encrypt certificate data at rest using AES-256-GCM (crypto.encryption)."""
+    return encrypt_json(data, get_aes_key())
+
+def decrypt_certificate_data(payload: bytes) -> dict:
+    """Decrypt AES-256-GCM certificate data, with read-only fallback for legacy Fernet rows."""
+    if is_aesgcm_payload(payload):
+        return decrypt_json(payload, get_aes_key())
+    if is_fernet_token(payload) and os.path.exists(KEY_FILE):
+        with open(KEY_FILE, "rb") as f:
+            legacy_key = f.read()
+        raw = decrypt_legacy_fernet(payload, legacy_key)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DecryptionError("Legacy certificate record is not valid UTF-8 JSON.") from exc
+    raise DecryptionError("Unsupported or invalid encrypted certificate payload.")
 
 def init_db():
     with connect() as c:
@@ -117,7 +152,7 @@ def init_db():
             c.execute("INSERT OR IGNORE INTO users(username,password,role) VALUES(?,?,?)",(u,generate_password_hash(p),r))
 
 def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+    return sha256_hash(data)
 
 def merkle_leaf(field_name, value):
     # Domain separation distinguishes leaf hashes from internal-node hashes.
@@ -166,16 +201,12 @@ def verify_proof(field_name, value, proof, expected_root):
     return hmac.compare_digest(current, expected_root)
 
 def sign_root(root):
-    private = serialization.load_pem_private_key(open(PRIVATE_FILE,"rb").read(), password=None)
-    return private.sign(root.encode(), padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH), hashes.SHA256())
+    private = load_private_key(PRIVATE_FILE, password=_rsa_key_password())
+    return sign_data(root, private)
 
 def verify_signature(root, signature):
-    public = serialization.load_pem_public_key(open(PUBLIC_FILE,"rb").read())
-    try:
-        public.verify(signature, root.encode(), padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH), hashes.SHA256())
-        return True
-    except Exception:
-        return False
+    public = load_public_key(PUBLIC_FILE)
+    return crypto_verify_signature(root, signature, public)
 
 def audit(event):
     now = datetime.now(timezone.utc).isoformat()
@@ -354,7 +385,7 @@ def issue():
         signature=sign_root(root)
         claim=secrets.token_urlsafe(8)
         cert_no="CV-"+secrets.token_hex(4).upper()
-        encrypted=cipher().encrypt(json.dumps(data).encode())
+        encrypted=encrypt_certificate_data(data)
         with connect() as c:
             c.execute("""INSERT INTO certificates(cert_no,owner_id,encrypted_data,merkle_root,signature,expiry,claimed,claim_hash,created_at)
                          VALUES(?,NULL,?,?,?,?,0,?,?)""",
@@ -387,7 +418,12 @@ def share(cert_id):
         else:
             row=c.execute("SELECT * FROM certificates WHERE id=?",(cert_id,)).fetchone()
     if not row: abort(404)
-    data=json.loads(cipher().decrypt(row["encrypted_data"]).decode())
+    try:
+        data=decrypt_certificate_data(row["encrypted_data"])
+    except DecryptionError:
+        audit("DECRYPT_FAILED:"+row["cert_no"])
+        flash("Unable to decrypt this certificate record securely.")
+        return redirect(url_for("dashboard"))
     if request.method=="POST":
         selected=request.form.getlist("fields")
         allowed=list(data.keys())
@@ -403,7 +439,13 @@ def share(cert_id):
         with connect() as c:
             c.execute("INSERT INTO shares(token,cert_id,fields,expires_at,created_at) VALUES(?,?,?,?,?)",(token,cert_id,json.dumps(selected),exp,datetime.now(timezone.utc).isoformat()))
         audit("SHARE_CREATED:"+row["cert_no"])
-        return render_template("share_created.html", token=token)
+        verify_url=build_verification_url(request.host_url, token)
+        qr_data_uri=None
+        try:
+            qr_data_uri=generate_verification_qr_data_uri(request.host_url, token)
+        except QRGenerationError:
+            flash("Share link created, but QR code generation failed.")
+        return render_template("share_created.html", token=token, verify_url=verify_url, qr_data_uri=qr_data_uri)
     return render_template("share.html", cert=row, fields=data)
 
 @app.route("/verify/<token>")
@@ -412,12 +454,18 @@ def verify(token):
         s=c.execute("SELECT * FROM shares WHERE token=?",(token,)).fetchone()
         if not s: return render_template("verify.html", result="INVALID LINK", details="This share link does not exist.")
         cert=c.execute("SELECT * FROM certificates WHERE id=?",(s["cert_id"],)).fetchone()
+    if not cert:
+        return render_template("verify.html", result="INVALID LINK", details="The referenced certificate could not be found.")
     now=datetime.now(timezone.utc)
     try: share_exp=datetime.fromisoformat(s["expires_at"])
     except Exception: share_exp=now-timedelta(seconds=1)
     if now > share_exp:
         return render_template("verify.html",result="LINK EXPIRED",details="The temporary sharing link has expired.")
-    data=json.loads(cipher().decrypt(cert["encrypted_data"]).decode())
+    try:
+        data=decrypt_certificate_data(cert["encrypted_data"])
+    except DecryptionError:
+        audit("VERIFIED:"+cert["cert_no"]+":TAMPERED")
+        return render_template("verify.html",result="TAMPERED",details="Stored certificate data failed integrity verification (decryption error).")
     selected=json.loads(s["fields"])
     proofs={k:merkle_proof(data,k) for k in selected}
     proofs_valid=all(verify_proof(k,data[k],proofs[k],cert["merkle_root"]) for k in selected)

@@ -40,6 +40,21 @@ If PowerShell blocks activation, run:
 ## Expiry
 The certificate expiry date is included as a Merkle-protected field. Verification checks it separately from the share-link expiry. A certificate can therefore have a valid signature but still be EXPIRED.
 
+## Cryptography & QR Layer (`crypto/`)
+Laraib's reusable cryptography and QR package provides:
+- `crypto/hashing.py` — SHA-256 hashing (`sha256_hash`, `sha256_file`, `sha256_json`, `verify_hash`) with constant-time comparison.
+- `crypto/signatures.py` — RSA-PSS (SHA-256) key management, signing, and verification (compatible with the existing Merkle-root signing workflow).
+- `crypto/encryption.py` — AES-256-GCM authenticated storage encryption (`CVGCM1` format with 12-byte random nonce per encryption), plus read-only compatibility for legacy Fernet rows.
+- `crypto/qr.py` — In-memory QR code generation for `/verify/<token>` share links (rendered inline via `data:image/png;base64,...` so tokens are never exposed in filenames or public paths).
+
+See `docs/LARAIB_CRYPTO_API.md` for full API documentation, environment variables (`CERTVAULT_AES_KEY`, `CERTVAULT_RSA_PRIVATE_KEY_PASSWORD`, etc.), team integration examples, and the safe legacy migration procedure (`scripts/migrate_fernet_to_aesgcm.py`).
+
+### Running the tests (Windows PowerShell)
+```powershell
+pip install pytest zxing-cpp
+pytest -v
+```
+
 ## Security notes / limitations
 This is an academic prototype, not production-ready. Change demo passwords and Flask secret before deployment; use HTTPS, secure cookie settings, CSRF protection, persistent key management and stronger account lockout/rate limiting before production. The prototype stores private keys locally and has no email/SMS delivery. The one-time claim code is displayed to the registrar for controlled demo handoff. The Employer demo account is provided, but public verification intentionally requires no login.
 
