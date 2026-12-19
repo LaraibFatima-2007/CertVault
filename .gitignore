@@ -225,3 +225,13 @@ __marimo__/
 *.db
 *.pem
 storage.key
+
+# Laraib cryptography and QR local secrets
+storage_aes.key
+*.qr.png
+qr_codes/
+
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
