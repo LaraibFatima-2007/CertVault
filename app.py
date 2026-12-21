@@ -211,10 +211,24 @@ def verify_signature(root, signature):
 def audit(event):
     now = datetime.now(timezone.utc).isoformat()
     with connect() as c:
+        # Lock before reading so two requests cannot chain to the same previous hash.
+        c.execute("BEGIN IMMEDIATE")
         row = c.execute("SELECT entry_hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
         prev = row["entry_hash"] if row else "GENESIS"
         digest = sha((prev + "|" + event + "|" + now).encode())
         c.execute("INSERT INTO audit(event,previous_hash,entry_hash,created_at) VALUES(?,?,?,?)",(event,prev,digest,now))
+
+def verify_audit_chain():
+    """Recompute the hash chain. Returns (True, None) or (False, id of first bad entry)."""
+    with connect() as c:
+        rows = c.execute("SELECT * FROM audit ORDER BY id").fetchall()
+    prev = "GENESIS"
+    for r in rows:
+        expected = sha((prev + "|" + r["event"] + "|" + r["created_at"]).encode())
+        if r["previous_hash"] != prev or r["entry_hash"] != expected:
+            return False, r["id"]
+        prev = r["entry_hash"]
+    return True, None
 
 def current_user():
     if "uid" not in session: return None
@@ -404,7 +418,11 @@ def claim():
         if not row or row["claimed"] or not hmac.compare_digest(row["claim_hash"],sha(code.encode())):
             flash("Certificate number or one-time claim code is incorrect, or already used.")
         else:
-            with connect() as c: c.execute("UPDATE certificates SET owner_id=?,claimed=1,claim_hash=NULL WHERE id=?",(current_user()["id"],row["id"]))
+            # "AND claimed=0" keeps the code single-use even if two requests arrive together.
+            with connect() as c: changed=c.execute("UPDATE certificates SET owner_id=?,claimed=1,claim_hash=NULL WHERE id=? AND claimed=0",(current_user()["id"],row["id"])).rowcount
+            if not changed:
+                flash("Certificate number or one-time claim code is incorrect, or already used.")
+                return render_template("claim.html")
             audit("CLAIMED:"+cert_no); flash("Certificate successfully claimed.")
             return redirect(url_for("dashboard"))
     return render_template("claim.html")
@@ -484,17 +502,19 @@ def verify(token):
 @role_required("registrar")
 def revoke(cert_id):
     with connect() as c:
-        c.execute("UPDATE certificates SET revoked=1 WHERE id=?",(cert_id,))
         row=c.execute("SELECT cert_no FROM certificates WHERE id=?",(cert_id,)).fetchone()
-    if row: audit("REVOKED:"+row["cert_no"])
-    flash("Certificate revoked.")
+        if not row: abort(404)
+        changed=c.execute("UPDATE certificates SET revoked=1 WHERE id=? AND revoked=0",(cert_id,)).rowcount
+    if changed: audit("REVOKED:"+row["cert_no"])
+    flash("Certificate revoked." if changed else "Certificate was already revoked.")
     return redirect(url_for("dashboard"))
 
 @app.route("/audit")
 @role_required("registrar")
 def audit_page():
     with connect() as c: rows=c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100").fetchall()
-    return render_template("audit.html",rows=rows)
+    intact,bad_id=verify_audit_chain()
+    return render_template("audit.html",rows=rows,intact=intact,bad_id=bad_id)
 
 @app.route("/about")
 def about():
